@@ -1,3 +1,4 @@
+package threeCognitive;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -34,18 +35,18 @@ public class AutonomyThree extends Robot {
 
 	// Vitesses
 	private static final double VITESSE = 60;        // vitesse en exploration
-	private static final double VITESSE_CIBLE = 40;  // vitesse quand on voit la cible
 	private static final double GAIN_CAP = 40;       // correction pour garder un cap
-	private static final double GAIN_ROTATION = 100; // correction pour garder la cible en face
 
-	// Distance (x caméra) en dessous de laquelle on s'arrête devant la cible
-	private static final double DIST_ARRET = 0.12;
-	// Nombre de pas sans voir la cible avant d'abandonner (~1 s)
-	private static final int MAX_PAS_SANS_CIBLE = 15;
-	// Distance (m) à la position partagée de la cible pour se considérer arrivé
-	private static final double DIST_CIBLE_CONNUE = 0.15;
-	// Près de la cible, on n'évite plus les obstacles (ce sont les robots déjà arrivés)
-	private static final double DIST_SANS_EVITEMENT = 0.35;
+	// Places autour de la cible : chaque robot a sa place sur un cercle autour de la cible,
+	// à l'angle numero * 45° (epuck0 à 0°, epuck1 à 45°, ...) -> pas de bouchon d'un seul côté
+	private static final double RAYON_PLACE = 0.13;     // cercle des places (le Supervisor accepte 0.25)
+	private static final double RAYON_APPROCHE = 0.4;   // on passe d'abord par un point plus loin, dans le même axe
+	private static final double DIST_POINT = 0.05;      // distance pour considérer un point atteint
+	// Fin de l'approche à la caméra (plus précis que l'odométrie)
+	private static final double DIST_ARRET_CAMERA = 0.09;  // distance (x caméra) où on s'arrête devant la cible
+	private static final double GAIN_ROTATION = 100;       // correction pour garder la cible en face
+	// Zone autour de la cible où le Supervisor compte le robot (+/- 0.25 m en x et en y)
+	private static final double ZONE_SUPERVISOR = 0.25;
 	// Nombre de pas en ligne droite après avoir évité un obstacle en REJOINDRE
 	private static final int PAS_CONTOURNEMENT = 8;
 	// Décalage entre le centre du robot et la caméra (m)
@@ -78,8 +79,10 @@ public class AutonomyThree extends Robot {
 	private double xCible;
 	private double yCible;
 
+	// Vrai quand on a atteint le point d'approche et qu'on va maintenant vers sa place
+	private boolean surLeCercle = false;
+
 	// Compteurs
-	private int pasSansCible = 0;
 	private int pasContournement = 0;
 
 	// Générateur de nombres aléatoires (pour départager deux cases égales)
@@ -172,10 +175,19 @@ public class AutonomyThree extends Robot {
 			// Noter la case où on se trouve (et prévenir les autres si elle est nouvelle)
 			noterCaseCourante();
 
-			// PRIORITÉ : si la caméra voit la cible, on y va
-			if (cible != null && !etat.equals("ALLER_CIBLE") && !etat.equals("ARRIVE")) {
+			// LEDs allumées dès qu'on pense être dans la zone du Supervisor
+			if (cibleConnue) {
+				Double[] p = getPosition();
+				boolean dansLaZone = Math.abs(p[0] - xCible) < ZONE_SUPERVISOR
+						&& Math.abs(p[1] - yCible) < ZONE_SUPERVISOR;
+				for (int i = 0; i < 10; i++) {
+					setLED(i, dansLaZone);
+				}
+			}
+
+			// PRIORITÉ : si la caméra voit la cible et que personne ne l'a encore trouvée
+			if (cible != null && !cibleConnue) {
 				etat = "ALLER_CIBLE";
-				pasSansCible = 0;
 			}
 
 			// 2. DÉCIDER + 3. AGIR, selon l'état courant
@@ -200,50 +212,46 @@ public class AutonomyThree extends Robot {
 				}
 
 			} else if (etat.equals("ALLER_CIBLE")) {
-				if (cible == null) {
-					// Cible perdue de vue : on avance encore un peu, puis on abandonne
-					move(VITESSE_CIBLE, VITESSE_CIBLE);
-					pasSansCible++;
-					if (pasSansCible > MAX_PAS_SANS_CIBLE) {
-						if (cibleConnue) {
-							etat = "REJOINDRE";
-						} else {
-							capVoulu = choisirNouveauCap(false);
-							etat = "TOURNER";
-						}
-					}
-				} else {
-					pasSansCible = 0;
-					double[] pos = cible.getPosition();
-					double x = pos[0];   // profondeur : distance devant le robot
-					double y = pos[1];   // > 0 : cible à gauche, < 0 : cible à droite
-
-					// Premier à voir la cible : on calcule sa position et on prévient tout le monde
-					if (!cibleConnue) {
-						calculerPositionCible(x, y);
-						broadcastMessage("CIBLE;" + xCible + ";" + yCible);
-						System.out.println(getName() + " : cible trouvée en (" + xCible + " ; " + yCible + ")");
-					}
-
-					if (x < DIST_ARRET) {
-						etat = "ARRIVE";
-					} else {
-						// Tourner proportionnellement à y pour garder la cible en face
-						double correction = GAIN_ROTATION * y;
-						move(VITESSE_CIBLE - correction, VITESSE_CIBLE + correction);
-					}
-				}
+				// Premier à voir la cible : on calcule sa position et on prévient tout le monde,
+				// puis on va à sa place autour de la cible comme les autres robots
+				double[] pos = cible.getPosition();
+				calculerPositionCible(pos[0], pos[1]);   // x : devant, y : à gauche
+				broadcastMessage("CIBLE;" + xCible + ";" + yCible);
+				System.out.println(getName() + " : cible trouvee en (" + xCible + " ; " + yCible + ")");
+				etat = "REJOINDRE";
 
 			} else if (etat.equals("REJOINDRE")) {
-				// Aller vers la position de la cible envoyée par un autre robot
-				Double[] pos = getPosition();
-				double distance = Math.hypot(xCible - pos[0], yCible - pos[1]);
+				// Aller à SA place autour de la cible, en 2 temps :
+				//  1. le point d'approche (à 0.4 m de la cible, dans l'axe de sa place), en évitant les obstacles
+				//  2. sa place (à 0.13 m de la cible), en ligne droite vers le centre
+				// Comme chaque robot arrive par son propre axe, ils ne se gênent pas.
+				double angle = numero * Math.PI / 4;
+				double rayon = surLeCercle ? RAYON_PLACE : RAYON_APPROCHE;
+				double xBut = xCible + rayon * Math.cos(angle);
+				double yBut = yCible + rayon * Math.sin(angle);
 
-				if (distance < DIST_CIBLE_CONNUE) {
-					// Assez près : on s'arrête même si on ne voit pas la cible
-					// (elle peut être cachée par les robots déjà arrivés)
-					etat = "ARRIVE";
-				} else if (obstacleDevant && distance > DIST_SANS_EVITEMENT) {
+				Double[] pos = getPosition();
+				double distance = Math.hypot(xBut - pos[0], yBut - pos[1]);
+
+				if (surLeCercle && cible != null) {
+					// Etape 2 et la caméra voit la cible : on se guide avec la caméra
+					// (la vraie distance, donc les erreurs d'odométrie ne comptent plus)
+					double[] posCam = cible.getPosition();
+					double x = posCam[0];   // distance devant le robot
+					double y = posCam[1];   // > 0 : cible à gauche, < 0 : cible à droite
+					if (x < DIST_ARRET_CAMERA) {
+						etat = "ARRIVE";
+					} else {
+						double correction = GAIN_ROTATION * y;
+						move(VITESSE / 2 - correction, VITESSE / 2 + correction);
+					}
+				} else if (distance < DIST_POINT) {
+					if (surLeCercle) {
+						etat = "ARRIVE";        // on est à sa place
+					} else {
+						surLeCercle = true;     // point d'approche atteint -> on rentre vers sa place
+					}
+				} else if (obstacleDevant && !surLeCercle) {
 					// Obstacle : pivoter du côté le plus libre
 					if (dist[0] + dist[1] > dist[7] + dist[6]) {
 						move(-30, 30);   // obstacle plutôt à droite -> tourner à gauche
@@ -251,21 +259,18 @@ public class AutonomyThree extends Robot {
 						move(30, -30);   // obstacle plutôt à gauche -> tourner à droite
 					}
 					pasContournement = PAS_CONTOURNEMENT;
-				} else if (pasContournement > 0) {
+				} else if (pasContournement > 0 && !surLeCercle) {
 					// Avancer un peu tout droit pour dépasser l'obstacle
 					move(VITESSE, VITESSE);
 					pasContournement--;
 				} else {
-					double cap = Math.atan2(yCible - pos[1], xCible - pos[0]);
-					suivreCap(cap, VITESSE);
+					double cap = Math.atan2(yBut - pos[1], xBut - pos[0]);
+					suivreCap(cap, surLeCercle ? VITESSE / 2 : VITESSE);   // plus lent pour la fin
 				}
 
 			} else if (etat.equals("ARRIVE")) {
-				// Arrivé près de la cible : arrêt et toutes les LEDs allumées
+				// Arrivé à sa place : arrêt (les LEDs sont gérées plus haut, selon la zone)
 				move(0, 0);
-				for (int i = 0; i < 10; i++) {
-					setLED(i, true);
-				}
 			}
 		}
 	}
@@ -290,9 +295,9 @@ public class AutonomyThree extends Robot {
 				cibleConnue = true;
 				xCible = Double.parseDouble(morceaux[1]);
 				yCible = Double.parseDouble(morceaux[2]);
-				System.out.println(getName() + " : message reçu, cible en (" + xCible + " ; " + yCible + ")");
+				System.out.println(getName() + " : message recu, cible en (" + xCible + " ; " + yCible + ")");
 				// On arrête de chercher et on va vers la cible
-				if (!etat.equals("ALLER_CIBLE") && !etat.equals("ARRIVE")) {
+				if (!etat.equals("ARRIVE")) {
 					etat = "REJOINDRE";
 				}
 			}
@@ -425,7 +430,7 @@ public class AutonomyThree extends Robot {
 		try {
 			numero = Integer.parseInt(getName().substring(5));   // "epuck3" -> 3
 		} catch (Exception e) {
-			System.err.println("Nom inattendu : " + getName() + " -> numéro 0 par défaut");
+			System.err.println("Nom inattendu : " + getName() + " -> numero 0 par defaut");
 			numero = 0;
 		}
 		double xDepart = 0.12 + 0.2 * (numero % 4);
@@ -434,7 +439,7 @@ public class AutonomyThree extends Robot {
 		odometry.setX(xDepart);
 		odometry.setY(yDepart);
 		odometry.setTheta(0);   // orienté vers +x, comme dans le monde
-		System.out.println(getName() + " : départ en (" + xDepart + " ; " + yDepart + ")");
+		System.out.println(getName() + " : depart en (" + xDepart + " ; " + yDepart + ")");
 	}
 	
 	
