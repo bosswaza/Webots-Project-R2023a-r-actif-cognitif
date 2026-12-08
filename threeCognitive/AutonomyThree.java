@@ -1,6 +1,7 @@
 package threeCognitive;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 import com.cyberbotics.webots.controller.Camera;
 import com.cyberbotics.webots.controller.CameraRecognitionObject;
@@ -26,8 +27,66 @@ public class AutonomyThree extends Robot {
 	private Emitter emitter;
 	private Receiver receiver;
 	private LED[] leds;
-	
-	
+
+	// Seuils des capteurs IR (~70 = rien, ~750 = contact)
+	// A AJUSTER après les tests
+	private static final double SEUIL_AVANT = 100;  // obstacle juste devant
+	private static final double SEUIL_COTE = 150;   // obstacle devant sur le côté
+
+	// Vitesses
+	private static final double VITESSE = 60;        // vitesse en exploration
+	private static final double VITESSE_CIBLE = 40;  // vitesse quand on voit la cible
+	private static final double GAIN_CAP = 40;       // correction pour garder un cap
+	private static final double GAIN_ROTATION = 100; // correction pour garder la cible en face
+
+	// Distance (x caméra) en dessous de laquelle on s'arrête devant la cible
+	private static final double DIST_ARRET = 0.12;
+	// Nombre de pas sans voir la cible avant d'abandonner (~1 s)
+	private static final int MAX_PAS_SANS_CIBLE = 15;
+	// Distance (m) à la position partagée de la cible pour se considérer arrivé
+	private static final double DIST_CIBLE_CONNUE = 0.15;
+	// Près de la cible, on n'évite plus les obstacles (ce sont les robots déjà arrivés)
+	private static final double DIST_SANS_EVITEMENT = 0.35;
+	// Nombre de pas en ligne droite après avoir évité un obstacle en REJOINDRE
+	private static final int PAS_CONTOURNEMENT = 8;
+	// Décalage entre le centre du robot et la caméra (m)
+	private static final double OFFSET_CAMERA = 0.03;
+
+	// Grille des cases visitées (cases de 0.5 m, la caméra voit à 0.5 m)
+	// Zone couverte : x de -2.5 à 2.5, y de -1.5 à 1.5 (la cible est dans x [-2;2], y [-1;1])
+	private static final double TAILLE_CASE = 0.5;
+	private static final double X_MIN = -2.5;
+	private static final double Y_MIN = -1.5;
+	private static final int NB_COL = 10;
+	private static final int NB_LIG = 6;
+	// visites[col][lig] = nombre de passages (de ce robot et des autres)
+	private int[][] visites = new int[NB_COL][NB_LIG];
+	// Dernière case où on était (pour savoir quand on change de case)
+	private int colCourante = -1;
+	private int ligCourante = -1;
+
+	// Etat courant de l'agent :
+	// "EVENTAIL", "EXPLORER", "TOURNER", "ALLER_CIBLE", "REJOINDRE" ou "ARRIVE"
+	private String etat = "EVENTAIL";
+
+	// Numéro du robot (epuck0 -> 0, epuck1 -> 1, ...)
+	private int numero = 0;
+	// Cap (angle dans le repère du monde) que le robot essaie de suivre
+	private double capVoulu = 0;
+
+	// Position de la cible dans le repère du monde, si quelqu'un l'a vue
+	private boolean cibleConnue = false;
+	private double xCible;
+	private double yCible;
+
+	// Compteurs
+	private int pasSansCible = 0;
+	private int pasContournement = 0;
+
+	// Générateur de nombres aléatoires (pour départager deux cases égales)
+	private Random rand = new Random();
+
+
 	public AutonomyThree() {
 		timeStep = 64;  // set the control time step
 				
@@ -93,11 +152,263 @@ public class AutonomyThree extends Robot {
 		// if necessary - allow the computation of the relative position of the robot
 		initLocalisation(); 
 		
+		// Eventail : chaque robot part avec un angle différent selon son numéro
+		// (0°, 45°, 90°, ... -> les 8 robots couvrent toutes les directions)
+		capVoulu = numero * Math.PI / 4;
+
 		// main control loop: perform simulation steps of timeStep milliseconds
 		// and leave the loop when the simulation is over
-		while (step(timeStep) != -1) {	
+		while (step(timeStep) != -1) {
 
+			// 1. PERCEVOIR
+			localise(false);                          // mettre à jour sa position
+			double[] dist = readDistanceSensorValues();
+			boolean obstacleDevant = dist[0] > SEUIL_AVANT || dist[7] > SEUIL_AVANT
+					|| dist[1] > SEUIL_COTE || dist[6] > SEUIL_COTE;
+			CameraRecognitionObject cible = targetDetected(cameraDetection());
+
+			// Lire tous les messages reçus des autres robots
+			lireMessages();
+
+			// Noter la case où on se trouve (et prévenir les autres si elle est nouvelle)
+			noterCaseCourante();
+
+			// PRIORITÉ : si la caméra voit la cible, on y va
+			if (cible != null && !etat.equals("ALLER_CIBLE") && !etat.equals("ARRIVE")) {
+				etat = "ALLER_CIBLE";
+				pasSansCible = 0;
+			}
+
+			// 2. DÉCIDER + 3. AGIR, selon l'état courant
+			if (etat.equals("EVENTAIL") || etat.equals("TOURNER")) {
+				// Pivoter sur place jusqu'à être tourné vers capVoulu
+				double erreur = ecartAngle(capVoulu, odometry.getTheta());
+				if (Math.abs(erreur) < 0.15) {
+					etat = "EXPLORER";
+				} else if (erreur > 0) {
+					move(-30, 30);   // tourner à gauche
+				} else {
+					move(30, -30);   // tourner à droite
+				}
+
+			} else if (etat.equals("EXPLORER")) {
+				// Aller tout droit jusqu'à un obstacle ou le bord de la zone
+				if (obstacleDevant || prochainPasHorsZone()) {
+					capVoulu = choisirNouveauCap(true);
+					etat = "TOURNER";
+				} else {
+					suivreCap(capVoulu, VITESSE);
+				}
+
+			} else if (etat.equals("ALLER_CIBLE")) {
+				if (cible == null) {
+					// Cible perdue de vue : on avance encore un peu, puis on abandonne
+					move(VITESSE_CIBLE, VITESSE_CIBLE);
+					pasSansCible++;
+					if (pasSansCible > MAX_PAS_SANS_CIBLE) {
+						if (cibleConnue) {
+							etat = "REJOINDRE";
+						} else {
+							capVoulu = choisirNouveauCap(false);
+							etat = "TOURNER";
+						}
+					}
+				} else {
+					pasSansCible = 0;
+					double[] pos = cible.getPosition();
+					double x = pos[0];   // profondeur : distance devant le robot
+					double y = pos[1];   // > 0 : cible à gauche, < 0 : cible à droite
+
+					// Premier à voir la cible : on calcule sa position et on prévient tout le monde
+					if (!cibleConnue) {
+						calculerPositionCible(x, y);
+						broadcastMessage("CIBLE;" + xCible + ";" + yCible);
+						System.out.println(getName() + " : cible trouvée en (" + xCible + " ; " + yCible + ")");
+					}
+
+					if (x < DIST_ARRET) {
+						etat = "ARRIVE";
+					} else {
+						// Tourner proportionnellement à y pour garder la cible en face
+						double correction = GAIN_ROTATION * y;
+						move(VITESSE_CIBLE - correction, VITESSE_CIBLE + correction);
+					}
+				}
+
+			} else if (etat.equals("REJOINDRE")) {
+				// Aller vers la position de la cible envoyée par un autre robot
+				Double[] pos = getPosition();
+				double distance = Math.hypot(xCible - pos[0], yCible - pos[1]);
+
+				if (distance < DIST_CIBLE_CONNUE) {
+					// Assez près : on s'arrête même si on ne voit pas la cible
+					// (elle peut être cachée par les robots déjà arrivés)
+					etat = "ARRIVE";
+				} else if (obstacleDevant && distance > DIST_SANS_EVITEMENT) {
+					// Obstacle : pivoter du côté le plus libre
+					if (dist[0] + dist[1] > dist[7] + dist[6]) {
+						move(-30, 30);   // obstacle plutôt à droite -> tourner à gauche
+					} else {
+						move(30, -30);   // obstacle plutôt à gauche -> tourner à droite
+					}
+					pasContournement = PAS_CONTOURNEMENT;
+				} else if (pasContournement > 0) {
+					// Avancer un peu tout droit pour dépasser l'obstacle
+					move(VITESSE, VITESSE);
+					pasContournement--;
+				} else {
+					double cap = Math.atan2(yCible - pos[1], xCible - pos[0]);
+					suivreCap(cap, VITESSE);
+				}
+
+			} else if (etat.equals("ARRIVE")) {
+				// Arrivé près de la cible : arrêt et toutes les LEDs allumées
+				move(0, 0);
+				for (int i = 0; i < 10; i++) {
+					setLED(i, true);
+				}
+			}
 		}
+	}
+
+	/**
+	 * Lit tous les messages reçus et met à jour la mémoire du robot.
+	 * 2 types de messages :
+	 *  - "VISITE;col;lig" : un autre robot est entré dans cette case
+	 *  - "CIBLE;x;y"      : un autre robot a vu la cible à cette position
+	 */
+	private void lireMessages() {
+		String message = checkMailBox();
+		while (message != null) {
+			String[] morceaux = message.split(";");
+
+			if (morceaux[0].equals("VISITE")) {
+				int col = Integer.parseInt(morceaux[1]);
+				int lig = Integer.parseInt(morceaux[2]);
+				visites[col][lig]++;
+
+			} else if (morceaux[0].equals("CIBLE") && !cibleConnue) {
+				cibleConnue = true;
+				xCible = Double.parseDouble(morceaux[1]);
+				yCible = Double.parseDouble(morceaux[2]);
+				System.out.println(getName() + " : message reçu, cible en (" + xCible + " ; " + yCible + ")");
+				// On arrête de chercher et on va vers la cible
+				if (!etat.equals("ALLER_CIBLE") && !etat.equals("ARRIVE")) {
+					etat = "REJOINDRE";
+				}
+			}
+			message = checkMailBox();
+		}
+	}
+
+	/**
+	 * Regarde dans quelle case de la grille se trouve le robot.
+	 * Si c'est une nouvelle case, on la compte et on prévient les autres.
+	 */
+	private void noterCaseCourante() {
+		Double[] pos = getPosition();
+		int col = (int) Math.floor((pos[0] - X_MIN) / TAILLE_CASE);
+		int lig = (int) Math.floor((pos[1] - Y_MIN) / TAILLE_CASE);
+
+		if (col < 0 || col >= NB_COL || lig < 0 || lig >= NB_LIG) {
+			return;   // hors de la grille
+		}
+		if (col != colCourante || lig != ligCourante) {
+			colCourante = col;
+			ligCourante = lig;
+			visites[col][lig]++;
+			broadcastMessage("VISITE;" + col + ";" + lig);
+		}
+	}
+
+	/**
+	 * Choisit la case voisine la moins visitée et renvoie le cap pour y aller.
+	 * @param obstacleDevant : si vrai, on ne choisit pas une case qui est devant nous
+	 * @return le nouveau cap (angle dans le repère du monde)
+	 */
+	private double choisirNouveauCap(boolean obstacleDevant) {
+		double meilleurCap = capVoulu + Math.PI;   // par défaut : demi-tour
+		int meilleurNbVisites = Integer.MAX_VALUE;
+
+		// On regarde les 8 cases autour de la case courante
+		for (int dc = -1; dc <= 1; dc++) {
+			for (int dl = -1; dl <= 1; dl++) {
+				int col = colCourante + dc;
+				int lig = ligCourante + dl;
+				if ((dc == 0 && dl == 0) || col < 0 || col >= NB_COL || lig < 0 || lig >= NB_LIG) {
+					continue;   // case courante ou hors de la grille
+				}
+
+				// Cap vers le centre de cette case
+				Double[] pos = getPosition();
+				double xCentre = X_MIN + (col + 0.5) * TAILLE_CASE;
+				double yCentre = Y_MIN + (lig + 0.5) * TAILLE_CASE;
+				double cap = Math.atan2(yCentre - pos[1], xCentre - pos[0]);
+
+				// Si un obstacle est devant, on ignore les cases dans cette direction (+/- 60°)
+				if (obstacleDevant && Math.abs(ecartAngle(cap, odometry.getTheta())) < Math.PI / 3) {
+					continue;
+				}
+
+				// Garder la case la moins visitée (au hasard en cas d'égalité)
+				if (visites[col][lig] < meilleurNbVisites
+						|| (visites[col][lig] == meilleurNbVisites && rand.nextBoolean())) {
+					meilleurNbVisites = visites[col][lig];
+					meilleurCap = cap;
+				}
+			}
+		}
+		return meilleurCap;
+	}
+
+	/**
+	 * @return vrai si, en continuant tout droit, le robot va sortir de la zone de recherche
+	 */
+	private boolean prochainPasHorsZone() {
+		Double[] pos = getPosition();
+		double xSuivant = pos[0] + 0.1 * Math.cos(odometry.getTheta());
+		double ySuivant = pos[1] + 0.1 * Math.sin(odometry.getTheta());
+		return xSuivant < X_MIN || xSuivant > X_MIN + NB_COL * TAILLE_CASE
+				|| ySuivant < Y_MIN || ySuivant > Y_MIN + NB_LIG * TAILLE_CASE;
+	}
+
+	/**
+	 * Calcule la position de la cible dans le repère du monde
+	 * à partir de ce que voit la caméra (x devant, y à gauche).
+	 */
+	private void calculerPositionCible(double x, double y) {
+		Double[] pos = getPosition();
+		double theta = odometry.getTheta();
+		double devant = x + OFFSET_CAMERA;
+		xCible = pos[0] + devant * Math.cos(theta) - y * Math.sin(theta);
+		yCible = pos[1] + devant * Math.sin(theta) + y * Math.cos(theta);
+		cibleConnue = true;
+	}
+
+	/**
+	 * Avance en corrigeant la direction pour suivre un cap donné.
+	 * Si l'écart est trop grand, on pivote d'abord sur place.
+	 */
+	private void suivreCap(double cap, double vitesse) {
+		double erreur = ecartAngle(cap, odometry.getTheta());
+		if (Math.abs(erreur) > 0.5) {
+			if (erreur > 0) move(-30, 30);
+			else move(30, -30);
+		} else {
+			double correction = GAIN_CAP * erreur;
+			move(vitesse - correction, vitesse + correction);
+		}
+	}
+
+	/**
+	 * @return l'écart entre deux angles, ramené entre -PI et PI
+	 * (> 0 : il faut tourner à gauche, < 0 : il faut tourner à droite)
+	 */
+	private double ecartAngle(double angleVoulu, double angleActuel) {
+		double ecart = angleVoulu - angleActuel;
+		while (ecart > Math.PI) ecart -= 2 * Math.PI;
+		while (ecart < -Math.PI) ecart += 2 * Math.PI;
+		return ecart;
 	}
 	
 
@@ -105,12 +416,26 @@ public class AutonomyThree extends Robot {
 	/**
 	 * Initialisation of the computation of the relative position of the robot
 	 */
-	private void initLocalisation() {		
+	private void initLocalisation() {
 		step(timeStep);
 		odometry.track_start_pos(encoder_unit * leftMotorSensor.getValue(), encoder_unit * rightMotorSensor.getValue());
-		odometry.setX(0);
-		odometry.setY(0);
-		odometry.setTheta(Math.PI/2);		
+
+		// Repère commun : au lieu de partir de (0;0), chaque robot part de sa vraie
+		// position dans le monde. Le Supervisor (mode non aléatoire) place toujours
+		// le robot n au même endroit : 4 par rangée, espacés de 0.2 m, tous tournés vers +x.
+		try {
+			numero = Integer.parseInt(getName().substring(5));   // "epuck3" -> 3
+		} catch (Exception e) {
+			System.err.println("Nom inattendu : " + getName() + " -> numéro 0 par défaut");
+			numero = 0;
+		}
+		double xDepart = 0.12 + 0.2 * (numero % 4);
+		double yDepart = 0.12 - 0.2 * (numero / 4);
+
+		odometry.setX(xDepart);
+		odometry.setY(yDepart);
+		odometry.setTheta(0);   // orienté vers +x, comme dans le monde
+		System.out.println(getName() + " : départ en (" + xDepart + " ; " + yDepart + ")");
 	}
 	
 	
